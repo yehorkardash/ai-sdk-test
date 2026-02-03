@@ -77,6 +77,18 @@ function genericMessagesToResponsesInput(messages: N8nMessage[]): {
     }
 
     if (msg.role === "assistant") {
+      // If we have the original response output from OpenAI, reuse it directly
+      // This ensures function_call items are preserved when sending back to OpenAI
+      if (
+        msg.response_metadata?.output != null &&
+        Array.isArray(msg.response_metadata.output) &&
+        msg.response_metadata.output.length > 0
+      ) {
+        inputItems.push(...(msg.response_metadata.output as ResponsesInputItem[]));
+        continue;
+      }
+
+      // Otherwise reconstruct from message content
       if (msg.content.type === "text") {
         inputItems.push({
           type: "message",
@@ -221,7 +233,7 @@ function parseResponsesOutput(output: unknown[]): {
 
 /**
  * Convert Responses API output array to N8nMessage[] (assistant turn).
- * Extracts message with output_text and each function_call as separate content.
+ * Extracts message with output_text, reasoning, and each function_call as separate content.
  */
 function outputToAssistantMessages(output: unknown[]): N8nMessage[] {
   const messages: N8nMessage[] = [];
@@ -234,8 +246,24 @@ function outputToAssistantMessages(output: unknown[]): N8nMessage[] {
           messages.push({
             role: "assistant",
             content: { type: "text", text: block.text },
+            id: (o.id as string) ?? undefined,
           });
         }
+      }
+    }
+    if (o.type === "reasoning") {
+      // Extract reasoning summary text
+      const summary = (o.summary as Array<Record<string, unknown>>) ?? [];
+      const reasoningText = summary
+        .map((s) => s.text)
+        .filter(Boolean)
+        .join("");
+      if (reasoningText) {
+        messages.push({
+          role: "assistant",
+          content: { type: "reasoning", text: reasoningText },
+          id: (o.id as string) ?? undefined,
+        });
       }
     }
     if (o.type === "function_call") {
@@ -247,59 +275,11 @@ function outputToAssistantMessages(output: unknown[]): N8nMessage[] {
           toolName: (o.name as string) ?? "",
           input: (o.arguments as string) ?? "{}",
         },
+        id: (o.id as string) ?? undefined,
       });
     }
   }
   return messages;
-}
-
-/**
- * Execute tool calls using bound tools and return tool-result messages.
- */
-async function executeToolCalls(
-  toolCalls: N8nToolCall[],
-  tools: N8nTool[]
-): Promise<N8nMessage[]> {
-  const results: N8nMessage[] = [];
-  const toolMap = new Map(tools.map((t) => [t.name, t]));
-
-  for (const call of toolCalls) {
-    const tool = toolMap.get(call.name);
-    let result: string | Record<string, unknown>;
-    let isError = false;
-
-    if (!tool) {
-      result = { error: `Unknown tool: ${call.name}` };
-      isError = true;
-    } else if (!tool.execute) {
-      result = { error: `Tool ${call.name} has no execute function` };
-      isError = true;
-    } else {
-      try {
-        const out = await tool.execute(call.arguments);
-        result =
-          typeof out === "string" ? out : (out as Record<string, unknown>);
-      } catch (err) {
-        result = {
-          error: err instanceof Error ? err.message : String(err),
-        };
-        isError = true;
-      }
-    }
-
-    console.log("result of tool call", result);
-    results.push({
-      role: "tool",
-      content: {
-        type: "tool-result",
-        toolCallId: call.id,
-        result,
-        isError,
-      },
-    });
-  }
-
-  return results;
 }
 
 // =============================================================================
@@ -316,19 +296,16 @@ export interface OpenAIChatModelConfig extends N8nChatModelConfig {
    * Base URL for the API (optional, for proxies)
    */
   baseURL?: string;
-
-  /**
-   * Maximum number of tool-call roundtrips before stopping.
-   * When the model returns tool calls, they are executed and sent back until
-   * the model returns a final text response or this limit is reached.
-   * @default 10
-   */
-  maxToolRoundtrips?: number;
 }
 
 /**
  * N8n chat model implementation using the OpenAI Responses API.
  * Supports text, tools (function calling), and streaming.
+ * 
+ * Note: This model does NOT execute tools automatically. When tool calls are
+ * returned by the model, they are passed to the framework (e.g., LangChain)
+ * which handles tool execution via its agent loop.
+ * 
  * @see https://platform.openai.com/docs/api-reference/responses/create
  */
 export class OpenAIChatModel extends BaseN8nChatModel<OpenAIChatModelConfig> {
@@ -353,99 +330,101 @@ export class OpenAIChatModel extends BaseN8nChatModel<OpenAIChatModelConfig> {
     config?: OpenAIChatModelConfig
   ): Promise<N8nGenerateResult> {
     const merged = this.mergeConfig(config) as OpenAIChatModelConfig;
-    const boundTools = merged.tools ?? this.tools;
-    const toolsForApi =
-      boundTools.length > 0
-        ? boundTools.map(genericToolToResponsesTool)
+    const { instructions, input } = genericMessagesToResponsesInput(messages);
+
+    const tools =
+      (merged.tools ?? this.tools).length > 0
+        ? (merged.tools ?? this.tools).map(genericToolToResponsesTool)
         : undefined;
     const tool_choice = genericToolChoiceToResponses(
-      merged.toolChoice ?? (toolsForApi?.length ? "auto" : undefined)
+      merged.toolChoice ?? (tools?.length ? "auto" : undefined)
     );
-    const maxRoundtrips = merged.maxToolRoundtrips ?? 10;
 
-    let currentMessages: N8nMessage[] = [...messages];
-    let totalUsage = {
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
+    const response = (await this.client.responses.create({
+      model: this.modelId,
+      input,
+      instructions: instructions ?? undefined,
+      max_output_tokens: merged.maxTokens,
+      temperature: merged.temperature,
+      top_p: merged.topP,
+      tools,
+      tool_choice,
+      parallel_tool_calls: true,
+      store: false,
+      stream: false,
+    } as Parameters<OpenAI["responses"]["create"]>[0])) as OpenAI.Responses.Response;
+
+    const { text, toolCalls } = parseResponsesOutput(
+      response.output as unknown[]
+    );
+
+    // Convert usage to N8n format
+    const usage = response.usage
+      ? {
+          promptTokens: response.usage.input_tokens ?? 0,
+          completionTokens: response.usage.output_tokens ?? 0,
+          totalTokens: response.usage.total_tokens ?? 0,
+          input_token_details: {
+            ...(response.usage.input_tokens_details?.cached_tokens != null && {
+              cache_read: response.usage.input_tokens_details.cached_tokens,
+            }),
+          },
+          output_token_details: {
+            ...(response.usage.output_tokens_details?.reasoning_tokens !=
+              null && {
+              reasoning: response.usage.output_tokens_details.reasoning_tokens,
+            }),
+          },
+        }
+      : undefined;
+
+    // Build response metadata
+    const response_metadata: Record<string, unknown> = {
+      model_provider: "openai",
+      model: response.model,
+      created_at: response.created_at,
+      id: response.id,
+      incomplete_details: response.incomplete_details,
+      metadata: response.metadata,
+      object: response.object,
+      status: response.status,
+      user: response.user,
+      service_tier: response.service_tier,
+      model_name: response.model,
+      // Store raw output for reconstructing messages later
+      output: response.output,
     };
-    let lastResponse: {
-      id?: string;
-      status?: string;
-      output?: unknown[];
-    } = {};
-    let lastText = "";
-    let lastToolCalls: N8nToolCall[] = [];
-    let lastFinishReason: N8nGenerateResult["finishReason"] = "stop";
 
-    for (let round = 0; round < maxRoundtrips; round++) {
-      const { instructions, input } =
-        genericMessagesToResponsesInput(currentMessages);
+    // Build additional_kwargs for provider-specific data
+    const additional_kwargs: Record<string, unknown> = {};
 
-      const response = (await this.client.responses.create({
-        model: this.modelId,
-        input,
-        instructions: instructions ?? undefined,
-        max_output_tokens: merged.maxTokens,
-        temperature: merged.temperature,
-        top_p: merged.topP,
-        tools: toolsForApi,
-        tool_choice,
-        parallel_tool_calls: true,
-        store: false,
-      } as Parameters<OpenAI["responses"]["create"]>[0])) as {
-        id?: string;
-        status?: string;
-        usage?: {
-          input_tokens?: number;
-          output_tokens?: number;
-          total_tokens?: number;
-        };
-        output?: unknown[];
-      };
-
-      lastResponse = response;
-      const usage = response.usage;
-      if (usage) {
-        totalUsage.promptTokens += usage.input_tokens ?? 0;
-        totalUsage.completionTokens += usage.output_tokens ?? 0;
-        totalUsage.totalTokens += usage.total_tokens ?? 0;
+    // Parse output for reasoning and other content
+    for (const item of response.output as unknown[]) {
+      const o = item as Record<string, unknown>;
+      if (o.type === "reasoning") {
+        additional_kwargs.reasoning = o;
       }
-
-      const output = (response.output ?? []) as unknown[];
-      const { text, toolCalls } = parseResponsesOutput(output);
-      lastText = text;
-      lastToolCalls = toolCalls;
-      lastFinishReason = "stop";
-      if (response.status === "incomplete") {
-        lastFinishReason = "length";
-      }
-
-      if (toolCalls.length === 0) {
-        return {
-          id: lastResponse.id,
-          text: lastText || "",
-          finishReason: lastFinishReason,
-          usage: totalUsage,
-          rawResponse: lastResponse,
-        };
-      }
-
-      const assistantMessages = outputToAssistantMessages(output);
-      const toolResultMessages = await executeToolCalls(toolCalls, boundTools);
-      currentMessages = [
-        ...currentMessages,
-        ...assistantMessages,
-        ...toolResultMessages,
-      ];
     }
 
+    // Create the message object
+    const message: N8nMessage = {
+      role: "assistant",
+      content: { type: "text", text },
+      id: response.id,
+      additional_kwargs,
+      response_metadata,
+    };
+
     return {
-      id: lastResponse.id,
-      text: lastText || "",
-      finishReason: "length",
-      usage: totalUsage,
-      rawResponse: lastResponse,
+      id: response.id,
+      text,
+      finishReason: response.status === "completed" ? "stop" : "other",
+      usage,
+      toolCalls,
+      message,
+      additional_kwargs,
+      response_metadata,
+      rawResponse: response,
     };
   }
 
@@ -502,6 +481,24 @@ export class OpenAIChatModel extends BaseN8nChatModel<OpenAIChatModelConfig> {
             arguments: (item.arguments as string) ?? "",
           };
         }
+        // Handle reasoning items
+        if (item?.type === "reasoning") {
+          const summary = (item.summary as Array<Record<string, unknown>>) ?? [];
+          const reasoningText = summary
+            .map((s) => s.text)
+            .filter(Boolean)
+            .join("");
+          if (reasoningText) {
+            yield { type: "text-delta", textDelta: reasoningText };
+          }
+        }
+      }
+
+      if (type === "response.reasoning_summary_text.delta") {
+        const delta = event.delta as string | undefined;
+        if (delta) {
+          yield { type: "text-delta", textDelta: delta };
+        }
       }
 
       if (type === "response.function_call_arguments.delta") {
@@ -530,12 +527,15 @@ export class OpenAIChatModel extends BaseN8nChatModel<OpenAIChatModelConfig> {
         }
       }
 
-      if (type === "response.done") {
-        const usage = (event.response as Record<string, unknown>)?.usage as
+      if (type === "response.done" || type === "response.completed") {
+        const responseData = (event.response as Record<string, unknown>) ?? event;
+        const usage = responseData.usage as
           | {
               input_tokens?: number;
               output_tokens?: number;
               total_tokens?: number;
+              input_tokens_details?: { cached_tokens?: number };
+              output_tokens_details?: { reasoning_tokens?: number };
             }
           | undefined;
         yield {

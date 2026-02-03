@@ -215,9 +215,24 @@ export interface N8nMessage {
   name?: string;
 
   /**
+   * Message ID from the provider
+   */
+  id?: string;
+
+  /**
    * For tool result messages - ID of the tool call this is responding to
    */
   toolCallId?: string;
+
+  /**
+   * Additional provider-specific data
+   */
+  additional_kwargs?: Record<string, unknown>;
+
+  /**
+   * Metadata about the response from the provider
+   */
+  response_metadata?: Record<string, unknown>;
 
   toolCalls?: any[];
 }
@@ -240,6 +255,62 @@ function convertToN8nRole(role: MessageType): N8nMessageRole {
 function convertToN8nMessage(
   msg: BaseMessage
 ): N8nMessage | N8nMessage[] {
+  // Handle ToolMessage specially
+  if (msg._getType() === "tool") {
+    const toolCallId = (msg as any).tool_call_id;
+    return {
+      role: "tool",
+      content: {
+        type: "tool-result",
+        toolCallId: toolCallId,
+        result: typeof msg.content === "string" ? msg.content : msg.content,
+        isError: false,
+      },
+      toolCallId,
+    };
+  }
+
+  // Handle AIMessage with tool_calls property
+  if (msg._getType() === "ai" && "tool_calls" in msg && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+    const messages: N8nMessage[] = [];
+    
+    // Preserve response_metadata and additional_kwargs on the first message
+    const response_metadata = msg.response_metadata;
+    const additional_kwargs = msg.additional_kwargs;
+    const messageId = msg.id;
+    
+    // First add text content if present
+    if (typeof msg.content === "string" && msg.content.length > 0) {
+      messages.push({
+        role: "assistant",
+        content: {
+          type: "text",
+          text: msg.content,
+        },
+        id: messageId,
+        response_metadata,
+        additional_kwargs,
+      });
+    } else {
+      // If no text content, create a message with response_metadata for reconstruction
+      messages.push({
+        role: "assistant",
+        content: {
+          type: "text",
+          text: "",
+        },
+        id: messageId,
+        response_metadata,
+        additional_kwargs,
+      });
+    }
+    
+    // Don't add tool calls as separate messages - they're already in response_metadata.output
+    // This prevents duplication and ensures proper reconstruction
+    
+    return messages;
+  }
+
   if (typeof msg.content === "string") {
     const genericMsg: N8nMessage = {
       role: convertToN8nRole(msg._getType()),
@@ -636,11 +707,29 @@ export interface N8nGenerateResult {
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
+    input_token_details?: {
+      cache_read?: number;
+    };
+    output_token_details?: {
+      reasoning?: number;
+    };
   };
   /**
    * Tool calls made by the model
    */
   toolCalls?: N8nToolCall[];
+  /**
+   * The generated message (for compatibility with LangChain)
+   */
+  message?: N8nMessage;
+  /**
+   * Additional provider-specific data
+   */
+  additional_kwargs?: Record<string, unknown>;
+  /**
+   * Metadata about the response from the provider
+   */
+  response_metadata?: Record<string, unknown>;
   rawResponse?: unknown;
 }
 
@@ -783,24 +872,51 @@ export class LangchainAdapter<
     options: this["ParsedCallOptions"]
   ): Promise<ChatResult> {
     // Convert LangChain messages to generic messages
-    const genericMessages = messages.map(convertToN8nMessage);
-
+    const genericMessages = messages.flatMap(convertToN8nMessage);
     // Call generic model
     const result = await this.genericModel.generate(genericMessages, options);
-    console.log("result", result);
+
+    // Build content blocks for the message
+    const content: ContentBlock[] = [];
+    if (result.text) {
+      content.push({
+        type: "text",
+        text: result.text,
+      });
+    }
+
+    // Build usage metadata
+    const usage_metadata = result.usage
+      ? {
+          input_tokens: result.usage.promptTokens ?? 0,
+          output_tokens: result.usage.completionTokens ?? 0,
+          total_tokens: result.usage.totalTokens ?? 0,
+          input_token_details: result.usage.input_token_details,
+          output_token_details: result.usage.output_token_details,
+        }
+      : undefined;
+
+    // Convert tool calls to LangChain format
+    const tool_calls =
+      result.toolCalls?.map((tc) => ({
+        id: tc.id,
+        name: tc.name,
+        args: tc.arguments,
+        type: "tool_call" as const,
+      })) ?? [];
+
     // Convert back to LangChain format
     const aiMessage = new AIMessage({
-      content: result.text,
-      usage_metadata: {
-        input_tokens: result.usage?.promptTokens ?? 0,
-        output_tokens: result.usage?.completionTokens ?? 0,
-        total_tokens: result.usage?.totalTokens ?? 0,
-      },
+      content: content.length > 0 ? content : result.text,
+      usage_metadata,
       response_metadata: {
+        ...result.response_metadata,
         model: this.genericModel.modelId,
         provider: this.genericModel.provider,
       },
+      additional_kwargs: result.additional_kwargs ?? {},
       id: result.id,
+      tool_calls,
     });
 
     return {
@@ -811,8 +927,8 @@ export class LangchainAdapter<
         },
       ],
       llmOutput: {
-        tokenUsage: result.usage,
-        finishReason: result.finishReason,
+        id: result.id,
+        estimatedTokenUsage: usage_metadata,
       },
     };
   }
@@ -822,24 +938,85 @@ export class LangchainAdapter<
     options: this["ParsedCallOptions"],
     runManager?: CallbackManagerForLLMRun
   ): AsyncGenerator<ChatGenerationChunk> {
-    const genericMessages = messages.map(convertToN8nMessage);
+    const genericMessages = messages.flatMap(convertToN8nMessage);
     const stream = this.genericModel.stream(genericMessages, options);
 
     for await (const chunk of stream) {
       if (chunk.type === "text-delta" && chunk.textDelta) {
+        const content: any[] = [
+          {
+            type: "text",
+            text: chunk.textDelta,
+          },
+        ];
+
         const chunkResult = new ChatGenerationChunk({
-          message: new AIMessageChunk({ content: chunk.textDelta }),
+          message: new AIMessageChunk({
+            content,
+            usage_metadata: chunk.usage
+              ? {
+                  input_tokens: chunk.usage.promptTokens ?? 0,
+                  output_tokens: chunk.usage.completionTokens ?? 0,
+                  total_tokens: chunk.usage.totalTokens ?? 0,
+                }
+              : undefined,
+          }),
           text: chunk.textDelta,
         });
         yield chunkResult;
         await runManager?.handleLLMNewToken(
           chunkResult.text ?? "",
-          undefined,
+          {
+            prompt: 0,
+            completion: 0,
+          },
           undefined,
           undefined,
           undefined,
           { chunk: chunkResult }
         );
+      } else if (chunk.type === "tool-call-delta" && chunk.toolCallDelta) {
+        const tool_call_chunks = [
+          {
+            type: "tool_call_chunk" as const,
+            id: chunk.toolCallDelta.id,
+            name: chunk.toolCallDelta.name,
+            args: chunk.toolCallDelta.argumentsDelta,
+            index: 0,
+          },
+        ];
+
+        const chunkResult = new ChatGenerationChunk({
+          message: new AIMessageChunk({
+            content: "",
+            tool_call_chunks,
+          }),
+          text: "",
+        });
+        yield chunkResult;
+      } else if (chunk.type === "finish") {
+        const usage_metadata = chunk.usage
+          ? {
+              input_tokens: chunk.usage.promptTokens ?? 0,
+              output_tokens: chunk.usage.completionTokens ?? 0,
+              total_tokens: chunk.usage.totalTokens ?? 0,
+            }
+          : undefined;
+
+        const chunkResult = new ChatGenerationChunk({
+          message: new AIMessageChunk({
+            content: "",
+            usage_metadata,
+            response_metadata: {
+              finish_reason: chunk.finishReason,
+            },
+          }),
+          text: "",
+          generationInfo: {
+            finish_reason: chunk.finishReason,
+          },
+        });
+        yield chunkResult;
       }
     }
   }
